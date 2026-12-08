@@ -19,6 +19,7 @@ The server finds the console by broadcast on the local network. Set `WING_HOST` 
 | `wing_tree` | Read a whole branch as nested JSON |
 | `wing_strips` | Name, mute, fader, source and main assignments for channels, aux, buses, mains, matrices or DCAs |
 | `wing_outputs` | What is routed to each output of a group (USB, LCL, AES50 and so on) |
+| `wing_aes50` | Health of the AES50 stagebox links: device, status and error counts; can reset the counters |
 | `wing_levels` | Audio level arriving at this Mac on each of the WING's USB inputs, in dBFS |
 | `wing_set` | Change parameters; returns the value before and after |
 

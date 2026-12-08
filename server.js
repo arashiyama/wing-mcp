@@ -24,6 +24,10 @@ function encode(addr, value) {
   if (value === undefined) return oscStr(addr);
   return Buffer.concat([oscStr(addr), oscStr(",s"), oscStr(String(value))]);
 }
+function encodeInt(addr, n) {
+  const b = Buffer.alloc(4); b.writeInt32BE(n);
+  return Buffer.concat([oscStr(addr), oscStr(",i"), b]);
+}
 function decode(m) {
   let o = 0;
   const str = () => { const e = m.indexOf(0, o); const s = m.toString("utf8", o, e); o = (e + 4) & ~3; return s; };
@@ -187,6 +191,29 @@ async function info() {
   return { ...consoleInfo, read_only: READONLY };
 }
 
+// ---------- AES50 stagebox links ----------
+const AES_PORTS = ["A", "B", "C"];
+async function aes50(a) {
+  const clear = (a.clear || []).map(p => String(p).toUpperCase());
+  for (const p of clear) if (!AES_PORTS.includes(p)) throw new Error("clear takes port letters A, B or C");
+  if (clear.length && READONLY) throw new Error("This server was started read-only (WING_READONLY=1).");
+  const snapshot = () => pool(AES_PORTS, 3, async p => ({
+    port: p,
+    device: (await val(`/$stat/${p}/dev`)) || "none",
+    status: await val(`/$stat/${p}/stat`),
+    corrected_errors: await val(`/$stat/${p}/errorsc`),
+    uncorrected_errors: await val(`/$stat/${p}/errorsu`),
+    preamp_remote: (await val(`/$stat/rmt_${p.toLowerCase()}`)) || "none",
+  }));
+  if (!clear.length) return { ports: await snapshot(), clock_locked: !!(await val("/$stat/lock")) };
+  const before = await snapshot();
+  await ready();
+  // The clear control lives in the status section, which wing_set refuses to touch.
+  for (const p of clear) await new Promise(r => sock.send(encodeInt(`/$stat/${p}/clrerr`, 1), OSC_PORT, host, r));
+  await new Promise(r => setTimeout(r, 300));
+  return { cleared: clear, before: before.filter(x => clear.includes(x.port)), ports: await snapshot() };
+}
+
 // ---------- levels (macOS only) ----------
 // The console's OSC interface carries no meters, so levels are measured on what the WING
 // sends this Mac over USB. meter.swift is compiled on first use.
@@ -249,6 +276,9 @@ const TOOLS = [
   { name: "wing_outputs", description: "Show what is routed to each output of a group. group is USB (to the computer), LCL (local XLR), AUX, A/B/C (AES50), SC, CRD, MOD, REC or AES. Each row gives the source group and number.",
     inputSchema: { type: "object", properties: { group: { type: "string", enum: OUT_GROUPS, default: "USB" } } },
     run: a => outputs(a.group) },
+  { name: "wing_aes50", description: "Show the health of the three AES50 stagebox links (ports A, B, C): connected device, link status, and the corrected and uncorrected error counts. Corrected errors were repaired and are inaudible; uncorrected errors are lost audio (clicks or dropouts) and usually mean a bad or unshielded cable. A few errors logged at plug-in are normal; counts that keep rising are not. Pass clear with port letters to reset those ports' counters, which changes nothing else on the console.",
+    inputSchema: { type: "object", properties: { clear: { type: "array", items: { type: "string", enum: ["A", "B", "C"] } } } },
+    run: a => aes50(a) },
   { name: "wing_levels", description: "Measure the audio level actually arriving at this Mac on the WING's USB inputs (the console's USB outputs 1-48), in dBFS, over a short listening window. Use it to check whether a source is reaching the computer. Inputs at exact digital silence have nothing routed to them; around -60 dBFS or lower is idle noise. Give inputs to report specific channels, otherwise every non-silent input is listed. macOS only.",
     inputSchema: { type: "object", properties: { seconds: { type: "number", minimum: 0.2, maximum: 10, default: 2 }, inputs: { type: "array", items: { type: "integer", minimum: 1, maximum: 48 } }, device: { type: "string", default: "WING" } } },
     run: a => levels(a) },
