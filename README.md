@@ -19,10 +19,11 @@ The server finds the console by broadcast on the local network. Set `WING_HOST` 
 | `wing_tree` | Read a whole branch as nested JSON |
 | `wing_strips` | Name, mute, fader, source and main assignments for channels, aux, buses, mains, matrices or DCAs |
 | `wing_outputs` | What is routed to each output of a group (USB, LCL, AES50 and so on) |
+| `wing_levels` | Audio level arriving at this Mac on each of the WING's USB inputs, in dBFS |
 | `wing_set` | Change parameters; returns the value before and after |
 
 ## Limits
 
-- It uses the console's OSC interface (UDP port 2223), which carries settings but not meters. Signal levels need the console's native protocol on port 2222, which this server does not speak.
+- It uses the console's OSC interface (UDP port 2223), which carries settings but not meters. `wing_levels` fills part of that gap by measuring what the WING sends the Mac over USB. It only covers sources routed to a USB output, and only on a Mac with the console connected by USB. It compiles `meter.swift` on first use, which needs the Xcode command-line tools, and macOS must allow the program running the server to use the microphone.
 - It polls on request; it does not watch for changes made at the console.
 - `wing_set` acts on the live console immediately.

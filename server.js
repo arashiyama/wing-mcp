@@ -8,6 +8,9 @@
 const dgram = require("dgram");
 const os = require("os");
 const readline = require("readline");
+const fs = require("fs");
+const path = require("path");
+const { execFile } = require("child_process");
 
 const OSC_PORT = 2223, DISCOVERY_PORT = 2222;
 const READONLY = process.env.WING_READONLY === "1";
@@ -152,7 +155,8 @@ async function strips(kind, from, to) {
   const hasInput = kind === "ch" || kind === "aux", hasMains = kind === "ch" || kind === "aux" || kind === "bus";
   return pool(ids, 6, async i => {
     const b = `/${kind}/${i}`;
-    const row = { strip: `${kind} ${i}`, name: await val(`${b}/name`), mute: !!(await val(`${b}/mute`)), fader_db: await val(`${b}/fdr`) };
+    // A strip with no name of its own shows the name of its source ($name).
+    const row = { strip: `${kind} ${i}`, name: (await val(`${b}/name`)) || (await val(`${b}/$name`)) || "", mute: !!(await val(`${b}/mute`)), fader_db: await val(`${b}/fdr`) };
     if (hasInput) row.source = `${await val(`${b}/in/conn/grp`)} ${await val(`${b}/in/conn/in`)}`;
     if (hasMains) {
       const on = await pool([1, 2, 3, 4], 4, m => val(`${b}/main/${m}/on`));
@@ -181,6 +185,33 @@ async function info() {
     consoleInfo = { ip: p[1], name: p[2], model: p[3], serial: p[4], firmware: p[5] };
   }
   return { ...consoleInfo, read_only: READONLY };
+}
+
+// ---------- levels (macOS only) ----------
+// The console's OSC interface carries no meters, so levels are measured on what the WING
+// sends this Mac over USB. meter.swift is compiled on first use.
+const METER_SRC = path.join(__dirname, "meter.swift"), METER_BIN = path.join(__dirname, "bin", "wing-meter");
+const exec = (cmd, args, timeout) => new Promise((resolve, reject) =>
+  execFile(cmd, args, { timeout }, (err, stdout, stderr) => err && !stdout ? reject(new Error((stderr || err.message).trim().split("\n").pop())) : resolve(stdout)));
+async function levels(a) {
+  if (process.platform !== "darwin") throw new Error("Level metering needs macOS with the WING connected by USB.");
+  const stale = !fs.existsSync(METER_BIN) || fs.statSync(METER_BIN).mtimeMs < fs.statSync(METER_SRC).mtimeMs;
+  if (stale) {
+    fs.mkdirSync(path.dirname(METER_BIN), { recursive: true });
+    await exec("swiftc", ["-O", METER_SRC, "-o", METER_BIN], 120000).catch(e => { throw new Error("Could not build the meter (needs the Xcode command-line tools): " + e.message); });
+  }
+  const seconds = Math.min(10, Math.max(0.2, a.seconds || 2));
+  const r = JSON.parse(await exec(METER_BIN, [a.device || "WING", String(seconds)], 20000));
+  if (r.error) throw new Error(r.error);
+  let rows = r.levels;
+  if (a.inputs && a.inputs.length) {
+    const have = new Map(rows.map(x => [x.input, x]));
+    rows = a.inputs.map(i => have.get(i) || { input: i, peak_dbfs: null, note: i > r.channels ? "no such input" : "digital silence" });
+  }
+  const out = { device: r.device, input_channels: r.channels, seconds: r.seconds, levels: rows };
+  if (!a.inputs || !a.inputs.length) out.silent_inputs = r.channels - r.levels.length;
+  if (!r.levels.length) out.note = "Every input is digital silence. Either nothing is routed to USB on the console, or macOS has refused this program microphone access (System Settings > Privacy & Security > Microphone).";
+  return out;
 }
 
 // ---------- writing ----------
@@ -218,6 +249,9 @@ const TOOLS = [
   { name: "wing_outputs", description: "Show what is routed to each output of a group. group is USB (to the computer), LCL (local XLR), AUX, A/B/C (AES50), SC, CRD, MOD, REC or AES. Each row gives the source group and number.",
     inputSchema: { type: "object", properties: { group: { type: "string", enum: OUT_GROUPS, default: "USB" } } },
     run: a => outputs(a.group) },
+  { name: "wing_levels", description: "Measure the audio level actually arriving at this Mac on the WING's USB inputs (the console's USB outputs 1-48), in dBFS, over a short listening window. Use it to check whether a source is reaching the computer. Inputs at exact digital silence have nothing routed to them; around -60 dBFS or lower is idle noise. Give inputs to report specific channels, otherwise every non-silent input is listed. macOS only.",
+    inputSchema: { type: "object", properties: { seconds: { type: "number", minimum: 0.2, maximum: 10, default: 2 }, inputs: { type: "array", items: { type: "integer", minimum: 1, maximum: 48 } }, device: { type: "string", default: "WING" } } },
+    run: a => levels(a) },
   { name: "wing_set", description: "Change WING parameters. This acts on the live console immediately and can change what people hear: faders, mutes and routing take effect at once. Each change is a path and a value written as the console displays it (fader in dB such as -10, mute 0 or 1, names as text, routing group names such as USB or MAIN). Returns the value before and after each change.",
     inputSchema: { type: "object", properties: { changes: { type: "array", minItems: 1, maxItems: 100, items: { type: "object", properties: { path: { type: "string" }, value: { type: ["string", "number"] } }, required: ["path", "value"] } } }, required: ["changes"] },
     run: a => setMany(a.changes) },
