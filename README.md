@@ -1,0 +1,28 @@
+# WING MCP
+
+An MCP server that lets Claude read and change the settings of a Behringer WING console over the network. One file, no dependencies; needs Node 18 or later.
+
+## Use
+
+```sh
+claude mcp add --scope user wing -- node /path/to/wing-mcp/server.js
+```
+
+The server finds the console by broadcast on the local network. Set `WING_HOST` to its IP address to skip that, and `WING_READONLY=1` to refuse every change.
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `wing_info` | Console name, model, IP address and firmware |
+| `wing_get` | Read parameters or branches by path, e.g. `/ch/1/fdr` |
+| `wing_tree` | Read a whole branch as nested JSON |
+| `wing_strips` | Name, mute, fader, source and main assignments for channels, aux, buses, mains, matrices or DCAs |
+| `wing_outputs` | What is routed to each output of a group (USB, LCL, AES50 and so on) |
+| `wing_set` | Change parameters; returns the value before and after |
+
+## Limits
+
+- It uses the console's OSC interface (UDP port 2223), which carries settings but not meters. Signal levels need the console's native protocol on port 2222, which this server does not speak.
+- It polls on request; it does not watch for changes made at the console.
+- `wing_set` acts on the live console immediately.
