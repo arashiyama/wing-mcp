@@ -36,3 +36,7 @@ The server finds the console by broadcast on the local network. Set `WING_HOST` 
 - `wing_set` acts on the live console immediately.
 - Test notes from `midi_send` and `rtpmidi_send` make real sound on whatever is listening.
 - The MIDI tools see and reach only what this Mac can. Traffic that a hardware MIDI router passes between other devices is invisible to them.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
