@@ -4,7 +4,15 @@
 //
 // Environment:
 //   WING_HOST      console IP address; found by broadcast when not set
-//   WING_READONLY  set to 1 to refuse every change
+//   WING_WRITE     set to 1 to allow changes for as long as the server runs
+//   WING_READONLY  set to 1 to force read-only whatever else is set
+//
+//   WING_WRITE_MINUTES  how long ~/.wing-write stays valid; default 60
+//
+// The server is read-only unless WING_WRITE=1 or the file ~/.wing-write exists
+// and was created or touched within the last hour. The file is checked on every
+// write, so creating or deleting it switches modes without a restart.
+// Every write, test note and refused attempt is appended to ~/.wing-audit.log.
 const dgram = require("dgram");
 const os = require("os");
 const readline = require("readline");
@@ -13,7 +21,32 @@ const path = require("path");
 const { execFile } = require("child_process");
 
 const OSC_PORT = 2223, DISCOVERY_PORT = 2222;
-const READONLY = process.env.WING_READONLY === "1";
+const WRITE_FILE = path.join(os.homedir(), ".wing-write");
+const AUDIT_FILE = path.join(os.homedir(), ".wing-audit.log");
+const WRITE_MINUTES = Number(process.env.WING_WRITE_MINUTES) > 0 ? Number(process.env.WING_WRITE_MINUTES) : 60;
+const FORCED_READONLY = process.env.WING_READONLY === "1";
+function writeState() {
+  if (FORCED_READONLY) return { on: false, why: "forced" };
+  if (process.env.WING_WRITE === "1") return { on: true };
+  let st; try { st = fs.statSync(WRITE_FILE); } catch { return { on: false, why: "off" }; }
+  const left = WRITE_MINUTES - (Date.now() - st.mtimeMs) / 60000;
+  return left > 0 ? { on: true, minutes_left: Math.ceil(left) } : { on: false, why: "expired" };
+}
+// One JSON object per line. A log that cannot be written never blocks the console.
+function audit(entry) {
+  try { fs.appendFileSync(AUDIT_FILE, JSON.stringify({ time: new Date().toISOString(), ...entry }) + "\n"); } catch {}
+}
+// Logs a send once its outcome is known, so a failed send is not recorded as sent.
+const logged = (entry, promise) => promise.then(r => { audit(entry); return r; }, e => { audit({ ...entry, error: e.message }); throw e; });
+const HOW = "This is the user's switch: ask them, do not create or touch the file yourself.";
+function needWrite(tool, detail) {
+  const w = writeState();
+  if (w.on) return;
+  audit({ tool, ...detail, refused: w.why });
+  throw new Error(w.why === "forced" ? "This server is read-only (WING_READONLY=1)."
+    : w.why === "expired" ? `Write access has expired (it lasts ${WRITE_MINUTES} minutes). The user renews it with: touch ~/.wing-write. ${HOW}`
+    : `This server is read-only. To allow changes to the console and test notes for ${WRITE_MINUTES} minutes, the user runs: touch ~/.wing-write (and deletes the file to go back to read-only sooner). ${HOW}`);
+}
 let host = process.env.WING_HOST || null;
 let consoleInfo = null;
 
@@ -188,7 +221,8 @@ async function info() {
     const p = r.args[0].split(",");
     consoleInfo = { ip: p[1], name: p[2], model: p[3], serial: p[4], firmware: p[5] };
   }
-  return { ...consoleInfo, read_only: READONLY };
+  const w = writeState();
+  return { ...consoleInfo, read_only: !w.on, ...(w.minutes_left ? { write_minutes_left: w.minutes_left } : {}) };
 }
 
 // ---------- AES50 stagebox links ----------
@@ -196,7 +230,7 @@ const AES_PORTS = ["A", "B", "C"];
 async function aes50(a) {
   const clear = (a.clear || []).map(p => String(p).toUpperCase());
   for (const p of clear) if (!AES_PORTS.includes(p)) throw new Error("clear takes port letters A, B or C");
-  if (clear.length && READONLY) throw new Error("This server was started read-only (WING_READONLY=1).");
+  if (clear.length) needWrite("wing_aes50", { clear });
   const snapshot = () => pool(AES_PORTS, 3, async p => ({
     port: p,
     device: (await val(`/$stat/${p}/dev`)) || "none",
@@ -211,6 +245,7 @@ async function aes50(a) {
   // The clear control lives in the status section, which wing_set refuses to touch.
   for (const p of clear) await new Promise(r => sock.send(encodeInt(`/$stat/${p}/clrerr`, 1), OSC_PORT, host, r));
   await new Promise(r => setTimeout(r, 300));
+  audit({ tool: "wing_aes50", cleared: clear });
   return { cleared: clear, before: before.filter(x => clear.includes(x.port)), ports: await snapshot() };
 }
 
@@ -315,37 +350,38 @@ function checkNote(a) {
   return { note, velocity, ms, chs };
 }
 async function rtpSend(a) {
-  if (READONLY) throw new Error("This server was started read-only (WING_READONLY=1).");
   if (a.action === "listen") return rtpJoin(a.host, a.port, null, Math.min(15, Math.max(0.5, a.seconds || 3)) * 1000);
-  if (a.action === "panic") return rtpJoin(a.host, a.port, async send => {
+  if (a.action === "panic") return logged({ tool: "rtpmidi_send", action: "panic", host: a.host, port: a.port }, rtpJoin(a.host, a.port, async send => {
     for (let ch = 0; ch < 16; ch++) { send([0xb0 | ch, 123, 0]); await sleep(3); send([0xb0 | ch, 64, 0]); await sleep(3); send([0xe0 | ch, 0, 0x40]); await sleep(3); }
     return { sent: "all-notes-off, sustain off and pitch-bend centre on all 16 channels" };
-  }, 300);
+  }, 300));
   if (a.action === "note") {
+    needWrite("rtpmidi_send", { action: "note", host: a.host, port: a.port });
     const { note, velocity, ms, chs } = checkNote(a);
-    return rtpJoin(a.host, a.port, async send => {
+    return logged({ tool: "rtpmidi_send", action: "note", host: a.host, port: a.port, channel: chs.length === 16 ? "all" : chs[0] + 1, note, velocity }, rtpJoin(a.host, a.port, async send => {
       for (const ch of chs) { send([0x90 | ch, note, velocity]); await sleep(2); }
       await sleep(ms);
       for (const ch of chs) { send([0x80 | ch, note, 0]); await sleep(2); }
       return { sent: `note ${note} at velocity ${velocity} for ${ms} ms on channel ${chs.length === 16 ? "1-16" : chs[0] + 1}` };
-    }, 200);
+    }, 200));
   }
   throw new Error("action must be panic, note or listen");
 }
 async function midiSend(a) {
-  if (READONLY) throw new Error("This server was started read-only (WING_READONLY=1).");
-  if (a.action === "panic") return helper("midi", ["panic", a.destination]);
+  if (a.action === "panic") return logged({ tool: "midi_send", action: "panic", destination: a.destination }, helper("midi", ["panic", a.destination]));
   if (a.action === "note") {
+    needWrite("midi_send", { action: "note", destination: a.destination });
     const { note, velocity, ms, chs } = checkNote({ ...a, channel: a.channel ?? 1 });
     if (chs.length !== 1) throw new Error("give one channel, 1-16");
-    return helper("midi", ["note", a.destination, chs[0] + 1, note, velocity, ms], ms + 15000);
+    return logged({ tool: "midi_send", action: "note", destination: a.destination, channel: chs[0] + 1, note, velocity },
+      helper("midi", ["note", a.destination, chs[0] + 1, note, velocity, ms], ms + 15000));
   }
   throw new Error("action must be panic or note");
 }
 
 // ---------- writing ----------
 async function setMany(changes) {
-  if (READONLY) throw new Error("This server was started read-only (WING_READONLY=1).");
+  needWrite("wing_set", { paths: changes.map(c => c.path) });
   const out = [];
   for (const c of changes) {
     const path = clean(c.path);
@@ -359,6 +395,7 @@ async function setMany(changes) {
     const after = await read(path);
     out.push({ path, before: before.value, requested: c.value, now: "error" in after ? "(could not read back)" : after.value });
   }
+  for (const o of out) audit({ tool: "wing_set", ...o });
   return out;
 }
 
@@ -412,8 +449,9 @@ async function handle(msg) {
   const ok = result => send({ jsonrpc: "2.0", id, result });
   if (method === "initialize")
     return ok({ protocolVersion: params?.protocolVersion || "2024-11-05", capabilities: { tools: {} },
-      serverInfo: { name: "wing", version: "1.1.0" },
-      instructions: "Controls a Behringer WING mixing console over the network. Read before you write: use wing_strips and wing_outputs for an overview, wing_get and wing_tree for detail. wing_set changes the live console at once; confirm with the user before changes that affect what is heard. wing_levels and wing_pitch measure audio arriving at this Mac; the midi_ and rtpmidi_ tools inspect and send MIDI, and their test notes make real sound, so say so before sending one." });
+      serverInfo: { name: "wing", version: "2.0.0" },
+      instructions: "Controls a Behringer WING mixing console over the network. Read before you write: use wing_strips and wing_outputs for an overview, wing_get and wing_tree for detail. wing_set changes the live console at once; confirm with the user before changes that affect what is heard. wing_levels and wing_pitch measure audio arriving at this Mac; the midi_ and rtpmidi_ tools inspect and send MIDI, and their test notes make real sound, so say so before sending one."
+        + " The server is read-only unless the user has enabled writes: wing_info reports read_only. When read-only, wing_set, clearing AES50 counters and test notes are refused; all-notes-off (panic) still works. Enabling writes is the user's decision, made by creating the file ~/.wing-write, and it expires after a while; never create, touch or delete that file yourself. Writes, test notes and refused attempts are logged to ~/.wing-audit.log." });
   if (method === "ping") return ok({});
   if (method === "tools/list") return ok({ tools: TOOLS.map(({ run, ...t }) => t) });
   if (method === "tools/call") {
