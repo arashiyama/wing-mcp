@@ -40,3 +40,7 @@ The server finds the console by broadcast on the local network. Set `WING_HOST` 
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Support
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/W5D52C410W)
